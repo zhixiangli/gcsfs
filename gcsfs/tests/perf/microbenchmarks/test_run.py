@@ -1,5 +1,6 @@
 import argparse
 import os
+import subprocess
 import unittest.mock as mock
 
 import pytest
@@ -68,7 +69,11 @@ def test_main_rcu_cli_args_and_environment(cli_argv, expected_env, tmp_path):
             {"GCSFS_BENCHMARK_BUCKET_TYPES": "stale_type"},
             clear=True,
         ),
-        mock.patch.object(run, "_run_benchmarks", return_value=None) as mock_run_bench,
+        mock.patch.object(
+            run, "_run_benchmarks", return_value=(0, "/tmp/results.json")
+        ) as mock_run_bench,
+        mock.patch.object(run, "_generate_report", return_value="/tmp/results.csv"),
+        mock.patch.object(run, "_print_csv_to_shell"),
         mock.patch("os.makedirs"),
     ):
         run.main()
@@ -89,7 +94,9 @@ def test_main_rejects_unknown_bucket_type(capsys):
     with (
         mock.patch("sys.argv", cli_argv),
         mock.patch.dict(os.environ, {}, clear=True),
-        mock.patch.object(run, "_run_benchmarks", return_value=None) as mock_run_bench,
+        mock.patch.object(
+            run, "_run_benchmarks", return_value=(0, "/tmp/results.json")
+        ) as mock_run_bench,
         mock.patch("os.makedirs"),
         pytest.raises(SystemExit) as exc,
     ):
@@ -113,7 +120,9 @@ def test_main_exits_when_bucket_type_flag_missing(caplog):
     with (
         mock.patch("sys.argv", cli_argv),
         mock.patch.dict(os.environ, {}, clear=True),
-        mock.patch.object(run, "_run_benchmarks", return_value=None) as mock_run_bench,
+        mock.patch.object(
+            run, "_run_benchmarks", return_value=(0, "/tmp/results.json")
+        ) as mock_run_bench,
         mock.patch("os.makedirs"),
         pytest.raises(SystemExit) as exc,
     ):
@@ -132,9 +141,10 @@ def test_run_benchmarks(mock_isdir, mock_subprocess):
 
     expected_json_path = os.path.join(results_dir, "results.json")
 
-    ret = run._run_benchmarks(results_dir, args)
+    rc, json_path = run._run_benchmarks(results_dir, args)
 
-    assert ret == expected_json_path
+    assert rc == 0
+    assert json_path == expected_json_path
     mock_subprocess.assert_called_once()
     cmd = mock_subprocess.call_args[0][0]
 
@@ -143,6 +153,20 @@ def test_run_benchmarks(mock_isdir, mock_subprocess):
     assert f"--benchmark-json={expected_json_path}" in cmd
     assert "log_cli=true" in cmd
     assert "log_cli_level=INFO" in cmd
+
+
+@mock.patch("subprocess.run")
+@mock.patch("os.path.isdir", return_value=True)
+def test_run_benchmarks_returns_nonzero_exit_code(mock_isdir, mock_subprocess):
+    mock_subprocess.side_effect = subprocess.CalledProcessError(
+        returncode=1, cmd=["pytest"]
+    )
+    args = argparse.Namespace(group="read", log="false", log_level="INFO")
+
+    rc, json_path = run._run_benchmarks("/tmp/results", args)
+
+    assert rc == 1
+    assert json_path == os.path.join("/tmp/results", "results.json")
 
 
 def test_process_benchmark_result():
@@ -288,8 +312,9 @@ def test_main_exits_nonzero_when_no_report(tmp_path):
     with (
         mock.patch("sys.argv", ["run.py", "--regional-bucket", "b"]),
         mock.patch.object(run, "_setup_environment"),
+        mock.patch("os.makedirs"),
         mock.patch.object(
-            run, "_run_benchmarks", return_value=str(tmp_path / "results.json")
+            run, "_run_benchmarks", return_value=(0, str(tmp_path / "results.json"))
         ),
         mock.patch.object(run, "_generate_report", return_value=None),
         pytest.raises(SystemExit) as exc,
@@ -299,6 +324,48 @@ def test_main_exits_nonzero_when_no_report(tmp_path):
 
     # Assert
     assert exc.value.code == 1
+
+
+@pytest.mark.parametrize(
+    "csv_report, expect_print",
+    [("/tmp/results.csv", True), (None, False)],
+)
+def test_main_propagates_nonzero_pytest_exit_code(tmp_path, csv_report, expect_print):
+    with (
+        mock.patch("sys.argv", ["run.py", "--regional-bucket", "b"]),
+        mock.patch.object(run, "_setup_environment"),
+        mock.patch("os.makedirs"),
+        mock.patch.object(
+            run, "_run_benchmarks", return_value=(2, str(tmp_path / "results.json"))
+        ),
+        mock.patch.object(run, "_generate_report", return_value=csv_report),
+        mock.patch.object(run, "_print_csv_to_shell") as mock_print,
+        pytest.raises(SystemExit) as exc,
+    ):
+        run.main()
+
+    assert exc.value.code == 2
+    if expect_print:
+        mock_print.assert_called_once_with(csv_report)
+    else:
+        mock_print.assert_not_called()
+
+
+def test_main_propagates_nonzero_exit_code_when_results_json_missing(tmp_path):
+    with (
+        mock.patch("sys.argv", ["run.py", "--regional-bucket", "b"]),
+        mock.patch.object(run, "_setup_environment"),
+        mock.patch("os.makedirs"),
+        mock.patch.object(
+            run, "_run_benchmarks", return_value=(2, str(tmp_path / "results.json"))
+        ),
+        mock.patch.object(run, "_print_csv_to_shell") as mock_print,
+        pytest.raises(SystemExit) as exc,
+    ):
+        run.main()
+
+    assert exc.value.code == 2
+    mock_print.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -313,7 +380,11 @@ def test_main_parallel_upload_flag_sets_environment(extra_argv, expected):
     with (
         mock.patch("sys.argv", ["run.py", "--regional-bucket=bkt", *extra_argv]),
         mock.patch.dict(os.environ, stale_environment, clear=True),
-        mock.patch.object(run, "_run_benchmarks", return_value=None),
+        mock.patch.object(
+            run, "_run_benchmarks", return_value=(0, "/tmp/results.json")
+        ),
+        mock.patch.object(run, "_generate_report", return_value="/tmp/results.csv"),
+        mock.patch.object(run, "_print_csv_to_shell"),
         mock.patch("os.makedirs"),
     ):
         run.main()

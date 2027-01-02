@@ -114,7 +114,7 @@ def _run_benchmarks(results_dir, args):
         args (argparse.Namespace): The parsed command-line arguments.
 
     Returns:
-        str: The path to the generated JSON results file.
+        tuple[int, str]: Pytest's exit code and the path to the JSON results file.
     """
     logging.info(f"Starting benchmark run for group: {args.group}")
 
@@ -150,13 +150,15 @@ def _run_benchmarks(results_dir, args):
 
     logging.info(f"Executing command: {' '.join(pytest_command)}")
 
+    rc = 0
     try:
         env = os.environ.copy()
         subprocess.run(pytest_command, check=True, env=env, text=True)
         logging.info(f"Benchmark run completed. Results saved to {json_output_path}")
     except subprocess.CalledProcessError as e:
+        rc = e.returncode
         logging.error(
-            f"Benchmark run completed with error: {e}, results saved to {json_output_path}"
+            f"Benchmark run exited with code {rc}; results may be at {json_output_path}"
         )
     except FileNotFoundError:
         logging.error(
@@ -164,7 +166,7 @@ def _run_benchmarks(results_dir, args):
         )
         sys.exit(1)
 
-    return json_output_path
+    return rc, json_output_path
 
 
 def _process_benchmark_result(bench, headers, extra_info_headers, stats_headers):
@@ -222,9 +224,10 @@ def _generate_report(json_path, results_dir):
     try:
         with open(json_path, "r") as f:
             data = json.load(f)
-    except json.JSONDecodeError:
+    except (FileNotFoundError, json.JSONDecodeError) as e:
         logging.error(
-            f"Failed to parse JSON results from {json_path}. The file might be empty or malformed."
+            f"Failed to read JSON results from {json_path}: {e}. "
+            "The file might be missing, empty, or malformed."
         )
         return None
 
@@ -477,13 +480,18 @@ def main():
     os.makedirs(results_dir, exist_ok=True)
 
     # Run benchmarks and generate report
-    json_result_path = _run_benchmarks(results_dir, args)
-    if json_result_path:
-        csv_report_path = _generate_report(json_result_path, results_dir)
-        if not csv_report_path:
-            logging.error("No benchmark results produced; failing the run.")
-            sys.exit(1)
+    rc, json_result_path = _run_benchmarks(results_dir, args)
+    csv_report_path = (
+        _generate_report(json_result_path, results_dir) if json_result_path else None
+    )
+    if csv_report_path:
         _print_csv_to_shell(csv_report_path)
+    else:
+        logging.error("No benchmark results produced; failing the run.")
+        sys.exit(rc if rc != 0 else 1)
+
+    if rc != 0:
+        sys.exit(rc)
 
 
 if __name__ == "__main__":
