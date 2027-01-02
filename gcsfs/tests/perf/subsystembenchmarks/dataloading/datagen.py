@@ -9,6 +9,7 @@ functions of the case parameters, so the read side picks the same columns withou
 reading data.
 """
 
+import contextlib
 import io
 import json
 import multiprocessing
@@ -45,14 +46,48 @@ def _chunks(rows, row_group_size):
         remaining -= n
 
 
+@contextlib.contextmanager
+def open_shard_writer(fs, path):
+    """Open a finalized shard writer, discarding HTTP ``GCSFile`` on error.
+
+    ``ZonalFile.__exit__`` already aborts on exception, whereas HTTP ``GCSFile``
+    inherits ``AbstractBufferedFile.__exit__`` -> ``close()`` -> final upload,
+    which can mask the original error or commit a truncated shard.
+    """
+    from gcsfs.core import GCSFile
+    from gcsfs.zonal_file import ZonalFile
+
+    with fs.open(path, "wb", finalize_on_close=True) as handle:
+        try:
+            yield handle
+        except BaseException:
+            if isinstance(handle, GCSFile) and not isinstance(handle, ZonalFile):
+                try:
+                    with contextlib.suppress(Exception):
+                        handle.discard()
+                finally:
+                    handle.closed = True
+            raise
+
+
 def _write_parquet_shard(fs, root, idx, rows, row_group_size, schema, make_chunk):
     import pyarrow.parquet as pq
 
     path = f"{root}/shard_{idx:05d}.parquet"
-    with fs.open(path, "wb", finalize_on_close=True) as f:
-        with pq.ParquetWriter(f, schema, compression="none") as writer:
+    with open_shard_writer(fs, path) as f:
+        writer = pq.ParquetWriter(f, schema, compression="none")
+        try:
             for n in _chunks(rows, row_group_size):
                 writer.write_table(make_chunk(n))
+            writer.close()
+        except BaseException:
+            # Skip/suppress ParquetWriter.close() on error so writing a footer
+            # to an aborted handle (or retrying close() from __del__ after a
+            # close failure) does not mask the original exception.
+            # Keep writer in scope until after open_shard_writer exits so C++
+            # ~FileWriter runs only after handle.closed = True.
+            writer.is_open = False
+            raise
     return path
 
 
@@ -134,7 +169,7 @@ def _write_pretok_jsonl(fs, root, idx, seq_len, rows, row_group_size):
 
     rng = np.random.default_rng(idx)
     path = f"{root}/shard_{idx:05d}.jsonl"
-    with fs.open(path, "wb", finalize_on_close=True) as f:
+    with open_shard_writer(fs, path) as f:
         for n in _chunks(rows, row_group_size):
             buf = io.StringIO()
             for _ in range(n):

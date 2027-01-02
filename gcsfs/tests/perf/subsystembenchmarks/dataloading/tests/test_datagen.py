@@ -1,10 +1,15 @@
+import gc
+import io
 import json
+import sys
 
 import pytest
 
 from gcsfs.tests.perf._common.test_imports import import_optional
 
-import_optional("pyarrow")
+pa = import_optional("pyarrow")
+pq = import_optional("pyarrow.parquet")
+import_optional("numpy")
 
 import fsspec  # noqa: E402
 
@@ -17,8 +22,6 @@ def _prefix(tmp_path):
 
 
 def test_pretok_parquet_shapes_and_rowgroups(tmp_path):
-    import pyarrow.parquet as pq
-
     prefix = _prefix(tmp_path)
     man = datagen.ingest_dataset(
         prefix,
@@ -38,12 +41,11 @@ def test_pretok_parquet_shapes_and_rowgroups(tmp_path):
     with fs.open(files[0], "rb") as f:
         pf = pq.ParquetFile(f)
     assert pf.num_row_groups == 4
+    assert [pf.metadata.row_group(i).num_rows for i in range(4)] == [25, 25, 25, 25]
     assert set(pf.schema_arrow.names) == {"tokens", "label"}
 
 
 def test_text_parquet_has_text_column(tmp_path):
-    import pyarrow.parquet as pq
-
     prefix = _prefix(tmp_path)
     datagen.ingest_dataset(
         prefix,
@@ -92,28 +94,6 @@ def test_unknown_format_raises(tmp_path):
         )
 
 
-def test_row_groups_are_streamed_not_buffered_whole(tmp_path):
-    """Shards reach gigabytes and are written concurrently; a chunked writer caps RAM at one
-    row group. The row-group layout the axis asks for must survive the chunking."""
-    import pyarrow.parquet as pq
-
-    prefix = _prefix(tmp_path)
-    datagen.ingest_dataset(
-        prefix,
-        fmt="pretok_parquet",
-        seq_len=8,
-        file_count=1,
-        rows_per_file=100,
-        row_group_size=25,
-    )
-    fs, root = fsspec.core.url_to_fs(prefix)
-    f0 = sorted(p for p in fs.ls(root, detail=False) if p.endswith(".parquet"))[0]
-    with fs.open(f0, "rb") as fh:
-        pf = pq.ParquetFile(fh)
-    assert pf.num_row_groups == 4
-    assert [pf.metadata.row_group(i).num_rows for i in range(4)] == [25, 25, 25, 25]
-
-
 class _RecordingFile:
     def __init__(self):
         self.writes = []
@@ -129,11 +109,126 @@ class _RecordingFile:
 
 
 class _RecordingFS:
-    def __init__(self):
-        self.file = _RecordingFile()
+    def __init__(self, handle=None):
+        self.file = _RecordingFile() if handle is None else handle
+        self.open_calls = []
 
     def open(self, path, mode, **kwargs):
+        self.open_calls.append((path, mode, kwargs))
         return self.file
+
+
+def test_row_groups_are_streamed_not_buffered_whole(monkeypatch):
+    """Shards reach gigabytes and are written concurrently; a chunked writer caps RAM at one
+    row group rather than buffering the full shard."""
+    written_chunk_rows = []
+    closed = []
+
+    class _RecordingParquetWriter:
+        def __init__(self, where, schema, compression=None):
+            self.is_open = True
+            self.where = where
+            self.schema = schema
+            self.compression = compression
+
+        def write_table(self, table):
+            written_chunk_rows.append(table.num_rows)
+
+        def close(self):
+            self.is_open = False
+            closed.append(True)
+
+    monkeypatch.setattr(pq, "ParquetWriter", _RecordingParquetWriter)
+    fs = _RecordingFS()
+
+    path = datagen._write_pretok_parquet(
+        fs, "root", 0, seq_len=8, rows=100, row_group_size=25
+    )
+
+    assert path == "root/shard_00000.parquet"
+    assert fs.open_calls == [
+        ("root/shard_00000.parquet", "wb", {"finalize_on_close": True})
+    ]
+    assert written_chunk_rows == [25, 25, 25, 25]
+    assert closed == [True]
+
+
+def test_parquet_write_error_propagates_unmasked_on_aborted_handle(monkeypatch):
+    """Errors during Parquet shard writes must not be masked by ParquetWriter.close()."""
+
+    seen = []
+    monkeypatch.setattr(sys, "unraisablehook", seen.append)
+    fs = _RecordingFS(handle=io.BytesIO())
+    schema = pa.schema([("x", pa.int64())])
+    calls = 0
+
+    def failing_chunk(n):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            # Simulate an aborted ZonalFile that is already closed when chunk 2 fails.
+            fs.file.close()
+            raise OSError("501 appendable write failed")
+        return pa.table({"x": list(range(n))}, schema=schema)
+
+    with pytest.raises(OSError, match="501 appendable write failed"):
+        datagen._write_parquet_shard(fs, "root", 0, 10, 5, schema, failing_chunk)
+
+    assert fs.open_calls == [
+        ("root/shard_00000.parquet", "wb", {"finalize_on_close": True})
+    ]
+    gc.collect()
+    assert seen == []
+
+
+def test_parquet_close_error_propagates_without_unraisable_on_gc(monkeypatch):
+    """A failing ParquetWriter.close() must propagate unmasked and not retry in __del__."""
+    seen = []
+    monkeypatch.setattr(sys, "unraisablehook", seen.append)
+
+    class _FailFooterBytesIO(io.BytesIO):
+        fail = False
+
+        def write(self, data):
+            if self.fail:
+                raise OSError("footer write failed")
+            return super().write(data)
+
+    buf = _FailFooterBytesIO()
+    close_calls = 0
+    del_calls = 0
+
+    class _FailCloseWriter(pq.ParquetWriter):
+        def close(self):
+            nonlocal close_calls
+            close_calls += 1
+            buf.fail = True
+            return super().close()
+
+        def __del__(self):
+            nonlocal del_calls
+            del_calls += 1
+            return super().__del__()
+
+    monkeypatch.setattr(pq, "ParquetWriter", _FailCloseWriter)
+    fs = _RecordingFS(handle=buf)
+    schema = pa.schema([("x", pa.int64())])
+
+    with pytest.raises(OSError, match="footer write failed"):
+        datagen._write_parquet_shard(
+            fs,
+            "root",
+            0,
+            5,
+            5,
+            schema,
+            lambda n: pa.table({"x": list(range(n))}, schema=schema),
+        )
+
+    gc.collect()
+    assert close_calls == 1
+    assert del_calls == 1
+    assert seen == []
 
 
 def test_jsonl_shard_is_streamed_not_buffered_whole():
@@ -143,6 +238,9 @@ def test_jsonl_shard_is_streamed_not_buffered_whole():
         fs, "root", 0, seq_len=4, rows=10, row_group_size=3
     )
     assert path == "root/shard_00000.jsonl"
+    assert fs.open_calls == [
+        ("root/shard_00000.jsonl", "wb", {"finalize_on_close": True})
+    ]
     assert len(fs.file.writes) == 4
     lines = b"".join(fs.file.writes).decode().strip().splitlines()
     assert len(lines) == 10
@@ -188,8 +286,6 @@ def test_corpus_bytes_are_deterministic_across_runs(tmp_path):
 
 
 def test_pretok_parquet_feature_columns(tmp_path):
-    import pyarrow.parquet as pq
-
     prefix = _prefix(tmp_path)
     man = datagen.ingest_dataset(
         prefix,
@@ -240,3 +336,84 @@ def test_feature_projection_run_length_clusters_columns():
     # 0 or >= count selects every feature column.
     assert datagen.feature_projection(20, 0) == list(range(20))
     assert datagen.feature_projection(20, 25) == list(range(20))
+
+
+def test_open_shard_writer_discards_http_gcsfile_without_finalizing_on_error():
+    from gcsfs.core import GCSFile
+    from gcsfs.zonal_file import ZonalFile
+
+    events = []
+
+    class _FakeHTTPGCSFile(GCSFile):
+        def __init__(self, location, *, fail_discard=False):
+            self.location = location
+            self.closed = False
+            self.mode = "wb"
+            self._fail_discard = fail_discard
+
+        def discard(self):
+            events.append(("discard", self.location))
+            if self._fail_discard:
+                raise RuntimeError("discard failed")
+            if self.location is not None:
+                self.location = None
+                self.closed = True
+
+        def close(self):
+            if not self.closed:
+                events.append(("finalize_close",))
+                self.closed = True
+
+    class _FakeZonalFile(ZonalFile):
+        def __init__(self):
+            self.closed = False
+            self.mode = "wb"
+
+        def discard(self):
+            events.append(("zonal_discard",))
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc_info):
+            events.append(("zonal_exit", exc_info[0]))
+            self.closed = True
+            return False
+
+    for loc, fail_discard in (
+        ("https://upload.example/session-1", False),
+        (None, False),
+        ("https://upload.example/session-2", True),
+    ):
+        events.clear()
+        handle = _FakeHTTPGCSFile(loc, fail_discard=fail_discard)
+        fs = _RecordingFS(handle=handle)
+        with pytest.raises(RuntimeError, match="boom"):
+            with datagen.open_shard_writer(fs, "b/shard.parquet"):
+                raise RuntimeError("boom")
+        assert fs.open_calls == [("b/shard.parquet", "wb", {"finalize_on_close": True})]
+        assert handle.closed is True
+        assert events == [("discard", loc)], events
+
+    # Normal exit calls close() without discarding.
+    events.clear()
+    ok_handle = _FakeHTTPGCSFile("https://upload.example/session-ok")
+    ok_fs = _RecordingFS(handle=ok_handle)
+    with datagen.open_shard_writer(ok_fs, "b/shard.parquet"):
+        pass
+    assert ok_fs.open_calls == [("b/shard.parquet", "wb", {"finalize_on_close": True})]
+    assert ok_handle.closed is True
+    assert events == [("finalize_close",)], events
+
+    # ZonalFile relies on its own __exit__ instead of HTTP discard().
+    events.clear()
+    zonal = _FakeZonalFile()
+    zonal_fs = _RecordingFS(handle=zonal)
+    with pytest.raises(RuntimeError, match="zonal boom"):
+        with datagen.open_shard_writer(zonal_fs, "b/shard.parquet"):
+            raise RuntimeError("zonal boom")
+    assert zonal_fs.open_calls == [
+        ("b/shard.parquet", "wb", {"finalize_on_close": True})
+    ]
+    assert zonal.closed is True
+    assert events == [("zonal_exit", RuntimeError)], events
