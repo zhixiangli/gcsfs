@@ -76,4 +76,6 @@ def test_chart_ships_the_driver_and_passes_the_scenario():
     assert env["REQUIREMENTS"] == "google-adk[fsspec,eval]==9.9.9 gcsfs>=2026.9.0,<2027"
     assert "ADK_REQUIREMENTS" not in env
     assert env["CKPT_WRITE_PATH"] == "gs://ckpt-bucket/checkpoints"
-    assert container["image"] == "python:3.12"
+    assert container["image"] == (
+        "python:3.12.16@sha256:6a5147c10864953ec4f0bfb231392018cf6eef451f6226a1355f8009864d4a31"
+    )
