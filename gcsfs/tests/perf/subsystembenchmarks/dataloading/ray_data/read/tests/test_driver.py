@@ -211,6 +211,8 @@ def test_rows_in_batch_with_pyarrow_table():
 def test_cache_type_and_block_size_reach_gcsfs_after_pickling(monkeypatch):
     import pickle
 
+    import fsspec
+
     import gcsfs
 
     seen = {}
@@ -218,20 +220,89 @@ def test_cache_type_and_block_size_reach_gcsfs_after_pickling(monkeypatch):
     def fake_open(self, path, mode="rb", block_size=None, **kwargs):
         seen.clear()
         seen.update(block_size=block_size or self.default_block_size, **kwargs)
+        return object()
 
-    monkeypatch.setattr(gcsfs.GCSFileSystem, "_open", fake_open)
-    fs = driver._GCSFileSystemWithCacheType(
-        cache_type="readahead", block_size=5 * 2**20, token="anon"
+    base_fs = gcsfs.GCSFileSystem(token="anon", skip_instance_cache=True)
+    monkeypatch.setattr(
+        base_fs, "glob", lambda pattern: ["bucket/data/shard_00000.parquet"]
     )
-    # Ray pickles the filesystem to its workers.
-    fs = pickle.loads(pickle.dumps(fs))
+    monkeypatch.setattr(fsspec.core, "url_to_fs", lambda url: (base_fs, "bucket/data"))
+    monkeypatch.setattr(driver._GCSFileSystemWithCacheType, "_cache", {})
+    monkeypatch.setattr(gcsfs.GCSFileSystem, "_open", fake_open)
 
-    fs._open("bucket/key", "rb")
-    assert seen == {"cache_type": "readahead", "block_size": 5 * 2**20}
-    fs._open("bucket/key", "rb", cache_type="none")
-    assert seen["cache_type"] == "none"  # explicit wins
-    fs._open("bucket/key", "wb")
+    arrow_fs, paths = driver.resolve_parquet_source(
+        "gs://bucket/data/", cache_type="readahead", block_size=8 * 2**20
+    )
+    assert paths == ["bucket/data/shard_00000.parquet"]
+    # Ray pickles the filesystem to its workers; clear the instance cache so
+    # loads must construct a fresh object with the pickled options.
+    payload = pickle.dumps(arrow_fs.handler.fs)
+    driver._GCSFileSystemWithCacheType._cache.clear()
+    fs = pickle.loads(payload)
+    assert fs is not arrow_fs.handler.fs
+
+    fs.open("bucket/key", "rb")
+    assert seen["cache_type"] == "readahead"
+    assert seen["block_size"] == 8 * 2**20
+    fs.open("bucket/key", "rb", cache_type=None)
+    assert seen["cache_type"] == "readahead"  # explicit None falls back to default
+    fs.open("bucket/key", "rb", cache_type="none")
+    assert seen["cache_type"] == "none"  # explicit non-None wins
+    fs.open("bucket/key", "wb")
     assert "cache_type" not in seen  # writes are untouched
+
+
+def test_resolve_parquet_source_omits_none_and_preserves_base_options(monkeypatch):
+    import fsspec
+
+    import gcsfs
+
+    def _stub_base(**kwargs):
+        fs = gcsfs.GCSFileSystem(token="anon", skip_instance_cache=True, **kwargs)
+        monkeypatch.setattr(
+            fs, "glob", lambda pattern: ["bucket/data/shard_00000.parquet"]
+        )
+        monkeypatch.setattr(fsspec.core, "url_to_fs", lambda url: (fs, "bucket/data"))
+        return fs
+
+    monkeypatch.setattr(driver._GCSFileSystemWithCacheType, "_cache", {})
+    base_fs = _stub_base(cache_type="none", block_size=4 * 2**20)
+    original_options = dict(base_fs.storage_options)
+
+    arrow_fs, _ = driver.resolve_parquet_source(
+        "gs://bucket/data/", cache_type="readahead", block_size=None
+    )
+    assert arrow_fs.handler.fs.storage_options["cache_type"] == "readahead"
+    assert arrow_fs.handler.fs.storage_options["block_size"] == 4 * 2**20
+    assert arrow_fs.handler.fs.read_cache_type == "readahead"
+    assert arrow_fs.handler.fs.default_block_size == 4 * 2**20
+
+    arrow_fs, _ = driver.resolve_parquet_source(
+        "gs://bucket/data/", cache_type=None, block_size=8 * 2**20
+    )
+    assert arrow_fs.handler.fs.storage_options["cache_type"] == "none"
+    assert arrow_fs.handler.fs.storage_options["block_size"] == 8 * 2**20
+    assert arrow_fs.handler.fs.read_cache_type == "none"
+    assert arrow_fs.handler.fs.default_block_size == 8 * 2**20
+    assert base_fs.storage_options == original_options
+
+    _stub_base()
+    arrow_fs, _ = driver.resolve_parquet_source(
+        "gs://bucket/data/", cache_type="readahead"
+    )
+    assert arrow_fs.handler.fs.storage_options["cache_type"] == "readahead"
+    assert "block_size" not in arrow_fs.handler.fs.storage_options
+
+    arrow_fs, _ = driver.resolve_parquet_source(
+        "gs://bucket/data/", block_size=8 * 2**20
+    )
+    assert "cache_type" not in arrow_fs.handler.fs.storage_options
+    assert arrow_fs.handler.fs.storage_options["block_size"] == 8 * 2**20
+    assert arrow_fs.handler.fs.read_cache_type is None
+
+    arrow_fs, _ = driver.resolve_parquet_source("gs://bucket/data/")
+    assert "cache_type" not in arrow_fs.handler.fs.storage_options
+    assert "block_size" not in arrow_fs.handler.fs.storage_options
 
 
 def test_cache_type_needs_gcsfs(parquet_dataset):

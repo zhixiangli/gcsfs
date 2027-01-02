@@ -37,9 +37,12 @@ logger = logging.getLogger(__name__)
 class _GCSFileSystemWithCacheType(gcsfs.GCSFileSystem):
     """gcsfs whose reads default to ``cache_type``.
 
-    pyarrow's FSSpecHandler opens files with no cache_type, and gcsfs has no
-    filesystem-level default for it. Taking it as a constructor argument keeps it when
-    Ray pickles the filesystem to its workers.
+    Preserved for manual ``--requirements`` A/B runs against ``gcsfs`` releases
+    predating PR #1173 (``6153eff2``), before ``GCSFileSystem(cache_type=...)``
+    was supported natively. Taking ``cache_type`` as a constructor argument keeps
+    it when Ray pickles the filesystem to its workers.
+
+    TODO: Remove once --requirements A/B runs on gcsfs < 6153eff2 are unneeded.
     """
 
     def __init__(self, *args, cache_type=None, **kwargs):
@@ -48,7 +51,8 @@ class _GCSFileSystemWithCacheType(gcsfs.GCSFileSystem):
 
     def _open(self, path, mode="rb", **kwargs):
         if "r" in mode and self.read_cache_type is not None:
-            kwargs.setdefault("cache_type", self.read_cache_type)
+            if kwargs.get("cache_type") is None:
+                kwargs["cache_type"] = self.read_cache_type
         return super()._open(path, mode, **kwargs)
 
 
@@ -179,7 +183,11 @@ def resolve_parquet_source(prefix, cache_type=None, block_size=None):
             raise ValueError(
                 f"cache_type/block_size need gcsfs, got {type(fs).__name__}"
             )
-        options = dict(fs.storage_options, cache_type=cache_type, block_size=block_size)
+        options = dict(fs.storage_options)
+        if cache_type is not None:
+            options["cache_type"] = cache_type
+        if block_size is not None:
+            options["block_size"] = block_size
         fs = _GCSFileSystemWithCacheType(**options)
     arrow_fs = pyarrow.fs.PyFileSystem(pyarrow.fs.FSSpecHandler(fs))
     if str(prefix).startswith("gs://"):
