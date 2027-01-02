@@ -799,3 +799,82 @@ def test_read_load_synchronizes_setup_before_first_round_timer(monkeypatch):
         "perf_counter",
         "gather",
     ]
+
+
+def test_host_aware_fsdp_strategy_rejects_local_full_checkpoint_when_weights_only(
+    monkeypatch, tmp_path
+):
+    import fsspec
+    from lightning.pytorch.strategies import FSDPStrategy
+
+    calls = []
+    broadcasts = []
+    orig_broadcast = FSDPStrategy.broadcast
+
+    def fake_broadcast(self, obj, src=0):
+        broadcasts.append((obj, src))
+        return orig_broadcast(self, obj, src=src)
+
+    def fake_load_checkpoint(self, checkpoint_path, weights_only=None):
+        calls.append((checkpoint_path, weights_only))
+        return {"ok": True}
+
+    monkeypatch.setattr(FSDPStrategy, "broadcast", fake_broadcast)
+    monkeypatch.setattr(FSDPStrategy, "load_checkpoint", fake_load_checkpoint)
+
+    strat = common.HostAwareFSDPStrategy()
+    local_file = tmp_path / "full.ckpt"
+    local_file.write_bytes(b"stub")
+    local_uri = f"local://{local_file}"
+    for path in (str(local_file), local_file, local_file.as_uri(), local_uri):
+        for kwargs in ({}, {"weights_only": None}, {"weights_only": True}):
+            with pytest.raises(ValueError, match="local full FSDP checkpoint"):
+                strat.load_checkpoint(path, **kwargs)
+    assert calls == []
+    assert len(broadcasts) == 12
+
+    strat.load_checkpoint(str(local_file), weights_only=False)
+    strat.load_checkpoint(local_uri, weights_only=False)
+    strat.load_checkpoint(str(local_file), False)
+    strat.load_checkpoint("gs://bucket/full.ckpt", True)
+    sharded_dir = tmp_path / "sharded.ckpt"
+    sharded_dir.mkdir()
+    for path in (str(sharded_dir), "gs://bucket/full.ckpt"):
+        for kwargs in (
+            {},
+            {"weights_only": None},
+            {"weights_only": True},
+            {"weights_only": False},
+        ):
+            strat.load_checkpoint(path, **kwargs)
+
+    chained = f"simplecache::{local_file.as_uri()}"
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            fsspec.core,
+            "strip_protocol",
+            lambda *a, **k: pytest.fail("strip_protocol must not be called"),
+        )
+        strat.load_checkpoint(chained)
+
+    assert calls == [
+        (str(local_file), False),
+        (local_uri, False),
+        (str(local_file), False),
+        ("gs://bucket/full.ckpt", True),
+        (str(sharded_dir), True),
+        (str(sharded_dir), True),
+        (str(sharded_dir), True),
+        (str(sharded_dir), False),
+        ("gs://bucket/full.ckpt", True),
+        ("gs://bucket/full.ckpt", True),
+        ("gs://bucket/full.ckpt", True),
+        ("gs://bucket/full.ckpt", False),
+        (chained, True),
+    ]
+
+    # Rank 0's broadcast path is validated even if another rank passed gs://.
+    monkeypatch.setattr(strat, "broadcast", lambda obj, src=0: str(local_file))
+    with pytest.raises(ValueError, match="local full FSDP checkpoint"):
+        strat.load_checkpoint("gs://bucket/full.ckpt")
+    assert len(calls) == 13

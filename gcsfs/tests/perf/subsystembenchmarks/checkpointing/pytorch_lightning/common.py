@@ -10,6 +10,7 @@ import transformers
 from lightning.pytorch.strategies import FSDPStrategy, ModelParallelStrategy
 from torch.utils.data import Dataset
 
+from gcsfs.tests.perf._common.lightning_fsdp import resolve_safe_fsdp_weights_only
 from gcsfs.tests.perf._common.llama import apply_llama_tp
 from gcsfs.tests.perf.subsystembenchmarks._common import accelerator, launcher
 from gcsfs.tests.perf.subsystembenchmarks.checkpointing.model_staging import model_dir
@@ -143,11 +144,29 @@ class HostAwareModelParallelStrategy(ModelParallelStrategy):
 
 
 class HostAwareFSDPStrategy(FSDPStrategy):
+    """FSDPStrategy with CPU root_device support and safe local-file guard.
+
+    ``load_checkpoint`` broadcasts ``checkpoint_path`` from rank 0 before
+    calling :func:`resolve_safe_fsdp_weights_only` so rank 0's path is
+    authoritative across ranks (see that helper for Lightning version details).
+    """
+
     @property
     def root_device(self) -> torch.device:
         if accelerator.device_kind() == "cpu":
             return torch.device("cpu")
         return super().root_device
+
+    def load_checkpoint(
+        self, checkpoint_path, weights_only: bool | None = None, **kwargs
+    ):
+        checkpoint_path = self.broadcast(checkpoint_path)
+        safe_weights_only = resolve_safe_fsdp_weights_only(
+            checkpoint_path, weights_only=weights_only
+        )
+        return super().load_checkpoint(
+            checkpoint_path, weights_only=safe_weights_only, **kwargs
+        )
 
 
 def trainer_device_args(world_size: int) -> dict:
