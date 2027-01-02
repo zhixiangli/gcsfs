@@ -10,10 +10,10 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 import hashlib
+import json
 import logging
 import math
 import os
-import pickle
 import posixpath
 import random
 import shutil
@@ -1133,7 +1133,10 @@ def _ray_checkpoint_from_uri(uri):
     return ray.train.Checkpoint(path=path, filesystem=arrow_filesystem)
 
 
-CHECKPOINT_SCHEMA_VERSION = 1
+# Bumped from 1 to 2 when RNG state switched from pickled bytes to JSON strings
+# and full-checkpoint (checkpoint.pt) loading switched to weights_only=True
+# (sharded DCP .metadata and bytes still use PyTorch DCP's reader/planner).
+CHECKPOINT_SCHEMA_VERSION = 2
 MODEL_CONFIG_FILES = ("config.json",)
 TOKENIZER_FILES = (
     "added_tokens.json",
@@ -1206,21 +1209,41 @@ def validate_checkpoint_metadata(saved_metadata, expected_metadata):
 
 def _capture_rng_state(*, use_cuda: bool | None = None):
     capture_cuda = (use_cuda is not False) and torch.cuda.is_available()
+    np_algo, np_keys, np_pos, np_has_gauss, np_cached_gauss = numpy.random.get_state()
+    py_version, py_internal, py_gauss_next = random.getstate()
     return {
         "torch": torch.get_rng_state(),
         "cuda": torch.cuda.get_rng_state_all() if capture_cuda else [],
-        "numpy": pickle.dumps(numpy.random.get_state()),
-        "python": pickle.dumps(random.getstate()),
+        "numpy": json.dumps(
+            [
+                np_algo,
+                np_keys.tolist(),
+                int(np_pos),
+                int(np_has_gauss),
+                float(np_cached_gauss),
+            ]
+        ),
+        "python": json.dumps([int(py_version), list(py_internal), py_gauss_next]),
     }
 
 
 def _restore_rng_state(state, *, use_cuda: bool | None = None):
     restore_cuda = (use_cuda is not False) and torch.cuda.is_available()
+    np_algo, np_keys, np_pos, np_has_gauss, np_cached_gauss = json.loads(state["numpy"])
+    np_state = (
+        str(np_algo),
+        numpy.asarray(np_keys, dtype=numpy.uint32),
+        int(np_pos),
+        int(np_has_gauss),
+        float(np_cached_gauss),
+    )
+    py_version, py_internal, py_gauss_next = json.loads(state["python"])
+    py_state = (int(py_version), tuple(int(x) for x in py_internal), py_gauss_next)
     torch.set_rng_state(state["torch"].cpu())
     if state["cuda"] and restore_cuda:
         torch.cuda.set_rng_state_all(state["cuda"])
-    numpy.random.set_state(pickle.loads(state["numpy"]))
-    random.setstate(pickle.loads(state["python"]))
+    numpy.random.set_state(np_state)
+    random.setstate(py_state)
 
 
 def _frozen_optimizer_state_from_canonical(model, optimizer_state):
@@ -1595,7 +1618,7 @@ class CheckpointManager:
                     state = torch.load(
                         Path(local_directory, "checkpoint.pt"),
                         map_location="cpu",
-                        weights_only=False,
+                        weights_only=True,
                     )
                     metadata = {
                         name: value

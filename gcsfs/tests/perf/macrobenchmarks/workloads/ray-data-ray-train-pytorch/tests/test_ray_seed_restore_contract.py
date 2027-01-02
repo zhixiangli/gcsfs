@@ -6,8 +6,8 @@ import ast
 import contextlib
 import dataclasses
 import datetime
+import json
 import os
-import pickle
 import posixpath
 import random
 import shutil
@@ -21,6 +21,7 @@ import pytest
 
 from gcsfs.tests.perf._common.test_imports import import_optional
 
+numpy = import_optional("numpy")
 torch = import_optional("torch")
 
 WORKLOAD_DIR = Path(__file__).resolve().parents[1]
@@ -86,22 +87,25 @@ def _load_sharded_checkpoint_ns(monkeypatch, *, mock_distributed: bool = True) -
     source = TRAIN_SCRIPT.read_text(encoding="utf-8")
     tree = ast.parse(source, filename=str(TRAIN_SCRIPT))
     wanted = set(_EXTRACT_SHARDED_NODES)
-    nodes = [
-        node
-        for node in tree.body
-        if isinstance(node, (ast.FunctionDef, ast.ClassDef)) and node.name in wanted
-    ]
-    found = {node.name for node in nodes}
-    missing = wanted - found
+    wanted_consts = {"CHECKPOINT_SCHEMA_VERSION"}
+    nodes = []
+    found = set()
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.ClassDef)) and node.name in wanted:
+            nodes.append(node)
+            found.add(node.name)
+        elif isinstance(node, ast.Assign):
+            targets = [
+                t.id
+                for t in node.targets
+                if isinstance(t, ast.Name) and t.id in wanted_consts
+            ]
+            if targets:
+                nodes.append(node)
+                found.update(targets)
+    missing = (wanted | wanted_consts) - found
     assert not missing, f"nodes not found in {TRAIN_SCRIPT.name}: {sorted(missing)}"
 
-    fake_numpy_state = {"value": ("MT19937", 42)}
-    fake_numpy = types.SimpleNamespace(
-        random=types.SimpleNamespace(
-            get_state=lambda: fake_numpy_state["value"],
-            set_state=lambda st: fake_numpy_state.__setitem__("value", st),
-        )
-    )
     fake_ray = types.SimpleNamespace(
         train=types.SimpleNamespace(
             get_context=lambda: types.SimpleNamespace(get_world_rank=lambda: 0),
@@ -134,27 +138,26 @@ def _load_sharded_checkpoint_ns(monkeypatch, *, mock_distributed: bool = True) -
         "Path": Path,
         "contextlib": contextlib,
         "dataclasses": dataclasses,
-        "numpy": fake_numpy,
-        "pickle": pickle,
+        "json": json,
+        "numpy": numpy,
         "random": random,
         "ray": fake_ray,
         "shutil": shutil,
         "tempfile": tempfile,
         "torch": torch_proxy,
-        "checkpoint_metadata": lambda cfg: {
-            "schema_version": 1,
-            "checkpoint_format": cfg.checkpoint_format,
-            "strategy": cfg.strategy,
-            "world_size": 1,
-            "tp_size": 1,
-            "dp_size": 1,
-            "model_config_sha256": "model-hash",
-            "tokenizer_sha256": "tok-hash",
-        },
     }
     exec(compile(mod_ast, str(TRAIN_SCRIPT), "exec"), ns)
+    ns["checkpoint_metadata"] = lambda cfg: {
+        "schema_version": ns["CHECKPOINT_SCHEMA_VERSION"],
+        "checkpoint_format": cfg.checkpoint_format,
+        "strategy": cfg.strategy,
+        "world_size": 1,
+        "tp_size": 1,
+        "dp_size": 1,
+        "model_config_sha256": "model-hash",
+        "tokenizer_sha256": "tok-hash",
+    }
     ns["_register_checkpoint_app_state"]()
-    ns["_fake_numpy_state"] = fake_numpy_state
     ns["_torch_proxy"] = torch_proxy
     return ns
 
@@ -233,18 +236,45 @@ def _save_cpu_seed(
 
 def test_cpu_seed_sharded_checkpoint_restores_on_gpu(monkeypatch, tmp_path):
     ns = _load_sharded_checkpoint_ns(monkeypatch)
-    cpu_model, _, cpu_scheduler, prepared = _save_cpu_seed(ns, monkeypatch, tmp_path)
+    saved_np_state = numpy.random.get_state()
+    saved_py_state = random.getstate()
+    try:
+        numpy.random.seed(12345)
+        random.seed(67890)
+        # Prime cached Gaussians so has_gauss=1 and gauss_next=<float> round-trip.
+        numpy.random.standard_normal()
+        random.gauss(0, 1)
+        assert numpy.random.get_state()[3] == 1
+        assert isinstance(random.getstate()[2], float)
+        cpu_model, _, cpu_scheduler, prepared = _save_cpu_seed(
+            ns, monkeypatch, tmp_path
+        )
+        expected_np = float(numpy.random.rand())
+        expected_py = random.random()
+        expected_np_gauss = float(numpy.random.standard_normal())
+        expected_py_gauss = random.gauss(0, 1)
 
-    torch_proxy = ns["_torch_proxy"]
-    torch_proxy.cuda_available = True
-    torch_proxy.cuda_rng_states = [torch.tensor([1, 2, 3], dtype=torch.uint8)]
-    torch_proxy.cuda_restore_calls.clear()
+        # Mutate RNG before restore to prove JSON RNG roundtrip restores exact stream.
+        numpy.random.seed(999)
+        random.seed(999)
 
-    gpu_model, gpu_optimizer, gpu_scheduler, gpu_manager = _build_sharded_components(
-        ns, use_gpu=True, seed=99
-    )
-    gpu_manager.restore(prepared.checkpoint)
+        torch_proxy = ns["_torch_proxy"]
+        torch_proxy.cuda_available = True
+        torch_proxy.cuda_rng_states = [torch.tensor([1, 2, 3], dtype=torch.uint8)]
+        torch_proxy.cuda_restore_calls.clear()
 
+        gpu_model, gpu_optimizer, gpu_scheduler, gpu_manager = (
+            _build_sharded_components(ns, use_gpu=True, seed=99)
+        )
+        gpu_manager.restore(prepared.checkpoint)
+
+        assert float(numpy.random.rand()) == expected_np
+        assert random.random() == expected_py
+        assert float(numpy.random.standard_normal()) == expected_np_gauss
+        assert random.gauss(0, 1) == expected_py_gauss
+    finally:
+        numpy.random.set_state(saved_np_state)
+        random.setstate(saved_py_state)
     assert torch_proxy.cuda_restore_calls == []
     assert gpu_scheduler.last_epoch == cpu_scheduler.last_epoch
     for name, cpu_param in cpu_model.named_parameters():
@@ -310,7 +340,21 @@ def test_cpu_seed_restore_preserves_optimizer_runtime_flags(
         # verify load_state_dict preserves it rather than overwriting with None).
         gpu_optimizer.param_groups[0]["fused"] = True
 
+        load_kwargs: list[dict] = []
+        if checkpoint_format == "full":
+
+            def _recording_load(*args, **kwargs):
+                load_kwargs.append(kwargs)
+                return torch.load(*args, **kwargs)
+
+            torch_proxy.load = _recording_load
+
         gpu_manager.restore(prepared.checkpoint)
+
+        if checkpoint_format == "full":
+            assert load_kwargs and all(
+                kwargs.get("weights_only") is True for kwargs in load_kwargs
+            )
 
         assert gpu_optimizer.param_groups[0]["fused"] is True
         assert gpu_optimizer.param_groups[0]["foreach"] is False
@@ -744,3 +788,40 @@ def test_cpu_seed_sharded_checkpoint_restores_without_cuda(monkeypatch, tmp_path
     for _, param in tpu_model.payload.named_parameters():
         expected = torch.ones_like(param) * torch.finfo(param.dtype).eps
         torch.testing.assert_close(tpu_optimizer.state[param]["exp_avg"], expected)
+
+
+def test_app_state_rejects_v1_pickled_rng_checkpoint_before_mutating_model(
+    monkeypatch,
+):
+    ns = _load_sharded_checkpoint_ns(monkeypatch, mock_distributed=False)
+    with _single_rank_gloo_group():
+        model, optimizer, _, manager = _build_sharded_components(
+            ns, use_gpu=False, seed=7
+        )
+        model.probe(torch.ones(2, 4)).sum().backward()
+        optimizer.step()
+        optimizer.zero_grad()
+        legacy_state = manager._app_state(restoring=False).state_dict()
+        legacy_state["model"] = {
+            k: v.detach().clone() + 1.0 for k, v in legacy_state["model"].items()
+        }
+        app_state = manager._app_state(restoring=True)
+        before_weight = model.probe.weight.detach().clone()
+        legacy_state["metadata"] = {
+            **legacy_state["metadata"],
+            "schema_version": 1,
+        }
+        legacy_state["rng_by_rank"] = {
+            "0": {
+                "torch": torch.get_rng_state(),
+                "cuda": [],
+                "numpy": b"\x80\x04\x95\x00",
+                "python": b"\x80\x04\x95\x00",
+            }
+        }
+        with pytest.raises(
+            ValueError,
+            match=r"checkpoint schema_version mismatch: saved=1, expected=2",
+        ):
+            app_state.load_state_dict(legacy_state)
+        assert torch.equal(model.probe.weight, before_weight)

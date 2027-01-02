@@ -412,6 +412,7 @@ def test_checkpoint_metadata_excludes_accelerator(tmp_path):
     meta_cpu = checkpoint_metadata(cpu_cfg)
     meta_tpu = checkpoint_metadata(tpu_cfg)
     assert "accelerator" not in meta_cpu
+    assert meta_cpu["schema_version"] == 2
     assert meta_cpu == meta_tpu
 
 
