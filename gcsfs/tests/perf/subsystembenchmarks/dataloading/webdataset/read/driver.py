@@ -2,6 +2,7 @@
 
 import contextlib
 import dataclasses
+import io
 import os
 import shutil
 import tempfile
@@ -74,6 +75,27 @@ def rank_cache_dir(cache_root, rank):
     return path
 
 
+def _decode_npy(key, data):
+    """Decodes ``.npy`` payloads into CPU tensors without allowing pickle."""
+    if key.rsplit(".", 1)[-1].lower() != "npy":
+        return None
+    import numpy as np
+    import torch
+
+    with io.BytesIO(data) as stream:
+        arr = np.lib.format.read_array(stream, allow_pickle=False)
+    if not arr.flags.writeable:
+        arr = arr.copy()
+    return torch.from_numpy(arr)
+
+
+def _decode_txt(key, data):
+    """Decodes ``.txt`` caption payloads as UTF-8."""
+    if key.rsplit(".", 1)[-1].lower() != "txt":
+        return None
+    return data.decode("utf-8")
+
+
 def build_dataset(prefix, params, *, split_by_node, cache_dir=None):
     """Constructs the WebDataset pipeline for one rank."""
     import webdataset as wds
@@ -105,7 +127,10 @@ def build_dataset(prefix, params, *, split_by_node, cache_dir=None):
     if params.sample_shuffle_enabled:
         dataset = dataset.shuffle(params.shuffle_buffer_size)
     if params.decode:
-        dataset = dataset.decode("torchrgb")
+        # Omit default gzfilter (pre=[]) and basichandlers (post=[]) so inner
+        # .gz members stay raw, unused JSON is skipped, .npy becomes a pinnable
+        # torch.Tensor, and pkl/pickle/pyd/pth handlers stay off.
+        dataset = dataset.decode("torchrgb", _decode_npy, _decode_txt, pre=[], post=[])
     return dataset.map(collect_sample)
 
 
@@ -117,7 +142,8 @@ def build_loader(dataset, params, pin_memory=False):
         batch_size=params.batch_size,
         num_workers=params.num_workers,
         collate_fn=identity_collate,
-        # Pins decoded image tensors for GPU copies; bytes and strings pass through.
+        # Pins decoded image tensors (including .npy) for accelerator copies;
+        # bytes and strings pass through.
         pin_memory=pin_memory,
     )
     if params.num_workers > 0:

@@ -1,9 +1,13 @@
 """WebDataset read driver wiring for CPU/GPU/TPU delivery."""
 
+import gzip
+import io
 import json
 import os
+import pickle
 import subprocess
 import sys
+import tarfile
 from pathlib import Path
 
 import pytest
@@ -11,8 +15,9 @@ import pytest
 from gcsfs.tests.perf._common.test_imports import import_optional
 
 torch = import_optional("torch")
-import_optional("webdataset")
+wds = import_optional("webdataset")
 import_optional("PIL")
+import_optional("numpy")
 
 from gcsfs.tests.perf.subsystembenchmarks._common import (  # noqa: E402
     accelerator,
@@ -146,6 +151,133 @@ def test_feed_moves_decoded_images_and_leaves_raw_bytes_on_host(
     else:
         assert all(isinstance(image, bytes) for image in images)
     assert sync_calls == [FAKE_GPU]
+
+
+def test_feed_moves_decoded_npy_images_to_device(tmp_path, sync_calls):
+    npy_prefix = f"{tmp_path}/data/"
+    imagegen.ingest_tar_shards(
+        npy_prefix,
+        fmt="image_tar",
+        file_count=_FILES,
+        rows_per_file=_ROWS,
+        pixel_budget=_TINY_PIXEL_BUDGET,
+        image_encoding="npy",
+        jpeg_quality=75,
+        sample_shape="pairs",
+    )
+    params = _params(decode=True, image_encoding="npy")
+    with driver.case_read_env(params):
+        dataset = driver.build_dataset(npy_prefix, params, split_by_node=False)
+        loader = driver.build_loader(dataset, params)
+        batches = list(driver.device_lib.feed(loader, FAKE_GPU))
+
+    samples = [sample for batch in batches for sample in batch]
+    images = [image for sample in samples for image in sample["images"]]
+    assert len(samples) == _FILES * _ROWS
+    assert images
+    assert all(
+        isinstance(image, torch.Tensor) and image.device == FAKE_GPU for image in images
+    )
+    assert sync_calls == [FAKE_GPU]
+
+
+_UNPICKLED = []
+
+
+def _record_unpickle():
+    _UNPICKLED.append(True)
+    return "unpickled"
+
+
+class _ForbidUnpickle:
+    def __reduce__(self):
+        return (_record_unpickle, ())
+
+
+def _write_tar(path, members):
+    with tarfile.open(path, "w") as tar:
+        for name, payload in members.items():
+            info = tarfile.TarInfo(name=name)
+            info.size = len(payload)
+            tar.addfile(info, io.BytesIO(payload))
+
+
+def test_decode_yields_cpu_tensor_for_npy_and_skips_pickle_and_json(
+    tmp_path, monkeypatch
+):
+    """Custom decode handles images/.npy/.txt while leaving json, pickle, and .gz raw."""
+    import numpy as np
+
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    arr = np.arange(28 * 28 * 3, dtype=np.uint8).reshape(28, 28, 3)
+    npy_bytes = imagegen.encode_image(arr, "npy", 75)[1]
+    jpg_bytes = imagegen.encode_image(arr, "jpeg", 75)[1]
+    png_bytes = imagegen.encode_image(arr, "png", 75)[1]
+    pkl_bytes = pickle.dumps(_ForbidUnpickle())
+    pkl_gz_bytes = gzip.compress(pkl_bytes)
+    txt_gz_bytes = gzip.compress(b"hello")
+    members = {
+        "00000.npy": npy_bytes,
+        "00000.image_0.npy": npy_bytes,
+        "00000.jpg": jpg_bytes,
+        "00000.png": png_bytes,
+        "00000.txt": b"hello",
+        "00000.json": b"{not valid json",
+        "00000.pkl": pkl_bytes,
+        "00000.pickle": pkl_bytes,
+        "00000.pyd": pkl_bytes,
+        "00000.pth": pkl_bytes,
+        "00000.pkl.gz": pkl_gz_bytes,
+        "00000.txt.gz": txt_gz_bytes,
+    }
+    _write_tar(data_dir / "shard_00000.tar", members)
+
+    monkeypatch.setattr(driver, "collect_sample", lambda sample: sample)
+    _UNPICKLED.clear()
+    try:
+        params = _params(file_count=1, rows_per_file=1, decode=True)
+        (sample,) = list(
+            driver.build_dataset(f"{data_dir}/", params, split_by_node=False)
+        )
+    finally:
+        unpickled = list(_UNPICKLED)
+        _UNPICKLED.clear()
+
+    assert unpickled == []
+    for key in ("npy", "image_0.npy", "jpg", "png"):
+        assert isinstance(sample[key], torch.Tensor)
+        assert sample[key].device.type == "cpu"
+    assert torch.equal(sample["npy"], torch.from_numpy(arr))
+    assert sample["txt"] == "hello"
+    assert sample["json"] == b"{not valid json"
+    for key in ("pkl", "pickle", "pyd", "pth"):
+        assert sample[key] == pkl_bytes
+    assert sample["pkl.gz"] == pkl_gz_bytes
+    assert sample["txt.gz"] == txt_gz_bytes
+
+
+def test_decode_rejects_object_npy(tmp_path):
+    """Object-dtype ``.npy`` members fail with DecodingError wrapping ValueError."""
+    import numpy as np
+
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    buf = io.BytesIO()
+    np.save(buf, np.array([_ForbidUnpickle()], dtype=object), allow_pickle=True)
+    _write_tar(data_dir / "shard_00000.tar", {"00000.npy": buf.getvalue()})
+
+    params = _params(file_count=1, rows_per_file=1, decode=True)
+    _UNPICKLED.clear()
+    try:
+        with pytest.raises(wds.DecodingError) as exc_info:
+            list(driver.build_dataset(f"{data_dir}/", params, split_by_node=False))
+    finally:
+        unpickled = list(_UNPICKLED)
+        _UNPICKLED.clear()
+
+    assert isinstance(exc_info.value.__cause__, ValueError)
+    assert unpickled == []
 
 
 def test_resampled_rounds_still_synchronize_after_stopping_at_target(
