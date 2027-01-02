@@ -98,10 +98,40 @@ def test_assert_fsspec_gcsfs_ignores_non_gs_prefix():
     driver.assert_fsspec_gcsfs("file:///tmp/x")
 
 
-def test_assert_gcsfs_backed_rejects_non_pyfilesystem():
-    import_optional("pyarrow")
+def test_assert_gcsfs_backed_fails_closed_for_non_gcsfs_filesystems():
+    import fsspec
+
+    import gcsfs
+
+    pafs = import_optional("pyarrow.fs")
+
     with pytest.raises(AssertionError, match="PyFileSystem"):
         driver.assert_gcsfs_backed(object())
+
+    memory_arrow_fs = pafs.PyFileSystem(pafs.FSSpecHandler(fsspec.filesystem("memory")))
+    with pytest.raises(AssertionError, match="not gcsfs-backed"):
+        driver.assert_gcsfs_backed(memory_arrow_fs)
+
+    class _NoFsHandler(pafs.FSSpecHandler):
+        def __init__(self):
+            super().__init__(fsspec.filesystem("memory"))
+            del self.fs
+
+    with pytest.raises(AssertionError, match="not gcsfs-backed"):
+        driver.assert_gcsfs_backed(pafs.PyFileSystem(_NoFsHandler()))
+
+    class _NoneFsHandler(pafs.FSSpecHandler):
+        def __init__(self):
+            super().__init__(fsspec.filesystem("memory"))
+            self.fs = None
+
+    with pytest.raises(AssertionError, match="not gcsfs-backed"):
+        driver.assert_gcsfs_backed(pafs.PyFileSystem(_NoneFsHandler()))
+
+    valid_fs = pafs.PyFileSystem(
+        pafs.FSSpecHandler(gcsfs.GCSFileSystem(token="anon", skip_instance_cache=True))
+    )
+    driver.assert_gcsfs_backed(valid_fs)
 
 
 # Module-level probe functions for mp.spawn pickling.

@@ -298,5 +298,5 @@ def assert_gcsfs_backed(fs):
             f"expected PyFileSystem(FSSpecHandler(gcsfs)), got {type(fs)!r}"
         )
     underlying = getattr(getattr(fs, "handler", None), "fs", None)
-    if underlying is not None and not isinstance(underlying, gcsfs.GCSFileSystem):
+    if not isinstance(underlying, gcsfs.GCSFileSystem):
         raise AssertionError(f"filesystem is not gcsfs-backed: {underlying!r}")
