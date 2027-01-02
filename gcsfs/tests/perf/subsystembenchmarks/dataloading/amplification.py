@@ -122,7 +122,7 @@ def has_eligible_rows(csv_path) -> bool:
     try:
         with open(csv_path, newline="") as f:
             return any(
-                bool(row.get("gcs_bucket_name")) and _read_prefix(row) is not None
+                _has_value(row.get("gcs_bucket_name")) and _read_prefix(row) is not None
                 for row in csv.DictReader(f)
             )
     except OSError:
@@ -141,10 +141,11 @@ def enrich_csv(csv_path, project, *, client):
 
     eligible = 0
     missing = []
+    missing_rows = set()
     failed = []
-    for row in rows:
+    for row_idx, row in enumerate(rows):
         bucket = row.get("gcs_bucket_name")
-        if not bucket:
+        if not _has_value(bucket):
             continue
 
         # Check if this row is for dataset or checkpoint read
@@ -158,7 +159,7 @@ def enrich_csv(csv_path, project, *, client):
             f"{prefix}_read_request_count",
             f"{prefix}_read_amplification_ratio",
         ]
-        if all(row.get(column) not in (None, "") for column in cols_to_check):
+        if all(_has_value(row.get(column)) for column in cols_to_check):
             continue
 
         try:
@@ -229,13 +230,15 @@ def enrich_csv(csv_path, project, *, client):
             logging.warning("amplification scrape failed for %s: %s", bucket, exc)
             failed.append(bucket)
 
-        if not all(row.get(column) not in (None, "") for column in cols_to_check):
+        if not all(_has_value(row.get(column)) for column in cols_to_check):
             missing.append(bucket)
+            missing_rows.add(row_idx)
 
-    for row in rows:
+    for row_idx, row in enumerate(rows):
         if (
-            _read_prefix(row)
-            and row.get("gcs_bucket_name")
+            row_idx not in missing_rows
+            and _read_prefix(row)
+            and _has_value(row.get("gcs_bucket_name"))
             and rapid_cache.is_rapid_cache_bucket_type(row.get("bucket_type"))
             and not _has_value(row.get(_HIT_RATIO))
         ):

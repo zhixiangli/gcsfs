@@ -366,20 +366,22 @@ def test_enrich_csv_rapid_cache_asymmetric_none_triggers_retry_without_torn_row(
     )
     egress_series = [_TimeSeries([_point(1500.0)])]
     req_series = [_TimeSeries([_point(10.0)])]
-    # Each pass ends with one (here empty) Rapid Cache hit-ratio query.
-    client = _SequencedClient(
-        [pass1_egress, pass1_reqs, [], egress_series, req_series, []]
-    )
+    # Pass 1 skips the Rapid Cache hit-ratio query while the row is incomplete;
+    # Pass 2 completes the row and then queries hit ratio.
+    client = _SequencedClient([pass1_egress, pass1_reqs, egress_series, req_series, []])
 
     first = amplification.enrich_csv(str(csv_path), "proj", client=client)
+    assert client.calls == 2
     assert first.missing_buckets == ("b-cold",)
     with open(csv_path, newline="") as f:
         row_pass1 = next(csv.DictReader(f))
     assert row_pass1["dataset_read_bytes"] == ""
     assert row_pass1["dataset_read_request_count"] == ""
     assert row_pass1["dataset_read_amplification_ratio"] == ""
+    assert row_pass1["rapid_cache_hit_ratio"] == ""
 
     second = amplification.enrich_csv(str(csv_path), "proj", client=client)
+    assert client.calls == 5
     assert second.missing_buckets == ()
     with open(csv_path, newline="") as f:
         row = next(csv.DictReader(f))
@@ -457,20 +459,22 @@ def test_enrich_csv_rapid_cache_keeps_one_sided_zero_missing(
 ):
     csv_path = tmp_path / "results.csv"
     _write_csv(csv_path, [_dataset_row("rapid_cache_cold")], _FIELDS + ["bucket_type"])
-    # Egress, requests, then the (empty) Rapid Cache hit-ratio query.
+    # Incomplete rows skip the Rapid Cache hit-ratio query.
     client = _SequencedClient(
         [
             [_TimeSeries([_point(egress_value)])],
             [_TimeSeries([_point(req_value)])],
-            [],
         ]
     )
 
     result = amplification.enrich_csv(str(csv_path), "proj", client=client)
 
+    assert client.calls == 2
     assert result.missing_buckets == ("b1",)
     assert result.failed_buckets == ()
-    assert _read_row(csv_path)["dataset_read_bytes"] == ""
+    row = _read_row(csv_path)
+    assert row["dataset_read_bytes"] == ""
+    assert row["rapid_cache_hit_ratio"] == ""
 
 
 def test_enrich_csv_keeps_a_row_with_a_dropped_minute_missing(tmp_path):
@@ -806,6 +810,72 @@ def test_hit_ratio_skipped_for_write_rows(tmp_path):
         rows = list(csv.DictReader(f))
     assert float(rows[0]["rapid_cache_hit_ratio"]) == 0.9
     assert rows[1]["rapid_cache_hit_ratio"] == ""
+
+
+def test_enrich_csv_skips_na_bucket_name(tmp_path):
+    """Bucketless local rows formatted with 'N/A' must not be treated as eligible."""
+    csv_path = tmp_path / "results.csv"
+    _write_csv(
+        csv_path,
+        [_dataset_row("rapid_cache_warm", bucket="N/A")],
+        _FIELDS + ["bucket_type"],
+    )
+    assert amplification.has_eligible_rows(csv_path) is False
+    client = _RecordingClient()
+    result = amplification.enrich_csv(str(csv_path), "proj", client=client)
+    assert (result.eligible, result.enriched, result.missing_buckets) == (0, 0, ())
+    assert client.requests == []
+
+
+@pytest.mark.parametrize(
+    "preset",
+    [
+        {
+            "dataset_read_bytes": "N/A",
+            "dataset_read_request_count": "N/A",
+            "dataset_read_amplification_ratio": "N/A",
+        },
+        {
+            "dataset_read_bytes": "1000",
+            "dataset_read_request_count": "N/A",
+            "dataset_read_amplification_ratio": "N/A",
+        },
+    ],
+    ids=["all-na", "partial-na"],
+)
+def test_enrich_csv_treats_na_amplification_columns_as_missing(tmp_path, preset):
+    """'N/A' markers in amplification columns are treated as missing."""
+    csv_path = tmp_path / "results.csv"
+    row = {
+        "benchmark_case_id": "case-na",
+        "gcs_bucket_name": "b-na",
+        "measurement_window_start_unix_seconds": "1000",
+        "measurement_window_end_unix_seconds": "1060",
+        "dataset_size_bytes": "500",
+        "measurement_round_count": "1",
+        **preset,
+    }
+    _write_csv(csv_path, [row], list(row))
+    client = _SequencedClient(
+        [
+            [],
+            [],
+            [_TimeSeries([_point(1000.0)])],
+            [_TimeSeries([_point(10.0)])],
+        ]
+    )
+
+    first = amplification.enrich_csv(str(csv_path), "proj", client=client)
+    assert (first.eligible, first.enriched, first.missing_buckets) == (1, 0, ("b-na",))
+    assert client.calls == 2
+
+    second = amplification.enrich_csv(str(csv_path), "proj", client=client)
+    assert (second.eligible, second.enriched, second.missing_buckets) == (1, 1, ())
+    assert client.calls == 4
+    enriched = _read_row(csv_path)
+    assert enriched["dataset_read_bytes"] == "1000"
+    assert enriched["dataset_read_request_count"] == "10"
+    assert float(enriched["dataset_read_amplification_ratio"]) == 2.0
 
 
 def test_has_eligible_rows(tmp_path):
