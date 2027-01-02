@@ -23,6 +23,7 @@ from gcsfs.tests.perf.subsystembenchmarks.checkpointing.pytorch.model import (  
 )
 from gcsfs.tests.perf.subsystembenchmarks.checkpointing.pytorch.parallelize import (  # noqa: E402
     build_mesh,
+    check_model_layout,
     parallelize,
     split_stage,
 )
@@ -268,6 +269,35 @@ def test_parallelize_rejects_moe_under_tp(tmp_path, fake_pg, layout):
     mesh = build_mesh(layout, "cpu")
     with pytest.raises(ValueError, match="MoE"):
         parallelize(model, mesh, layout)
+
+
+def test_check_model_layout_rejects_indivisible_tp_dimensions(tmp_path):
+    model_path = tiny_model_dir(tmp_path, kind="llama", num_layers=2)
+    model = build_model(model_path)
+    # tiny llama has num_attention_heads=8 and num_key_value_heads=8.
+    layout = _layout("tp", world_size=16, tp=16)
+    with pytest.raises(ValueError, match="evenly divide"):
+        check_model_layout(model, layout)
+
+
+def test_validate_llama_tp_dimensions():
+    from types import SimpleNamespace
+
+    from gcsfs.tests.perf._common.llama import validate_llama_tp_dimensions
+
+    gqa = SimpleNamespace(
+        hidden_size=64,
+        intermediate_size=128,
+        num_attention_heads=8,
+        num_key_value_heads=4,
+        vocab_size=256,
+    )
+    for bad_tp in (0, -1, False, True, 2.0):
+        with pytest.raises(ValueError, match="tp_size must be an int >= 1"):
+            validate_llama_tp_dimensions(gqa, bad_tp)
+    with pytest.raises(ValueError, match="num_key_value_heads"):
+        validate_llama_tp_dimensions(gqa, 8)
+    validate_llama_tp_dimensions(gqa, 4)
 
 
 def _parallel_state(tmp_path, **sizes):

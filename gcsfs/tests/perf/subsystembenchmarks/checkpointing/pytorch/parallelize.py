@@ -3,7 +3,10 @@ from torch.distributed.device_mesh import DeviceMesh, init_device_mesh
 from torch.distributed.fsdp import fully_shard
 from torch.distributed.tensor import Shard
 
-from gcsfs.tests.perf._common.llama import apply_llama_tp
+from gcsfs.tests.perf._common.llama import (
+    apply_llama_tp,
+    validate_llama_tp_dimensions,
+)
 from gcsfs.tests.perf.subsystembenchmarks.checkpointing.pytorch.layout import (
     STRATEGY_MESH_DIMS,
     Layout,
@@ -83,11 +86,13 @@ def check_model_layout(model: nn.Module, layout: Layout) -> None:
     if layout.strategy not in STRATEGY_MESH_DIMS:
         raise ValueError(f"Unsupported strategy {layout.strategy!r}")
     dims = STRATEGY_MESH_DIMS[layout.strategy]
-    if "tp" in dims and _experts_modules(model):
-        raise ValueError(
-            f"Strategy {layout.strategy!r} uses tensor parallelism, "
-            "which does not support MoE models"
-        )
+    if "tp" in dims:
+        if _experts_modules(model):
+            raise ValueError(
+                f"Strategy {layout.strategy!r} uses tensor parallelism, "
+                "which does not support MoE models"
+            )
+        validate_llama_tp_dimensions(model.config, layout.tensor_parallel_size)
     if "pp" in dims and len(model.model.layers) % layout.pipeline_parallel_size:
         raise ValueError(
             f"{len(model.model.layers)} layers do not split into "
