@@ -20,7 +20,15 @@ def _delete_op(gcs, path):
 
 
 all_benchmark_cases = get_delete_benchmark_cases()
-single_threaded_cases, _, _ = filter_test_cases(all_benchmark_cases)
+single_threaded_cases, multi_threaded_cases, multi_process_cases = filter_test_cases(
+    all_benchmark_cases
+)
+if multi_threaded_cases or multi_process_cases:
+    unsupported = [c.name for c in (*multi_threaded_cases, *multi_process_cases)]
+    raise ValueError(
+        "delete benchmarks only support single-threaded, single-process runs; "
+        f"got unsupported cases: {unsupported}"
+    )
 
 
 @pytest.mark.parametrize(

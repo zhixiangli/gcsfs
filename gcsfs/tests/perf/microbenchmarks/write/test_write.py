@@ -35,7 +35,15 @@ def _write_op_seq_fixed_duration(gcs, file_path, chunk_size, runtime):
 
 
 all_benchmark_cases = get_write_benchmark_cases()
-single_threaded_cases, _, multi_process_cases = filter_test_cases(all_benchmark_cases)
+single_threaded_cases, multi_threaded_cases, multi_process_cases = filter_test_cases(
+    all_benchmark_cases
+)
+if multi_threaded_cases:
+    unsupported = [c.name for c in multi_threaded_cases]
+    raise ValueError(
+        "write benchmarks do not support multi-threaded, single-process runs; "
+        f"got unsupported cases: {unsupported}"
+    )
 
 
 @pytest.mark.parametrize(

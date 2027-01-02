@@ -30,7 +30,15 @@ def _rename_files_sequential_op(gcs, file_paths):
 
 
 all_benchmark_cases = get_rename_benchmark_cases()
-single_threaded_cases, _, _ = filter_test_cases(all_benchmark_cases)
+single_threaded_cases, multi_threaded_cases, multi_process_cases = filter_test_cases(
+    all_benchmark_cases
+)
+if multi_threaded_cases or multi_process_cases:
+    unsupported = [c.name for c in (*multi_threaded_cases, *multi_process_cases)]
+    raise ValueError(
+        "rename benchmarks only support single-threaded, single-process runs; "
+        f"got unsupported cases: {unsupported}"
+    )
 single_threaded_directory_cases = [
     c for c in single_threaded_cases if "rename_files" not in c.name
 ]

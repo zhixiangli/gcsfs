@@ -25,7 +25,14 @@ def _pipe_op(gcs, file_path, data_buffer, chunk_size):
 
 
 all_benchmark_cases = get_pipe_benchmark_cases()
-single_threaded_cases, _, multi_process_cases = filter_test_cases(all_benchmark_cases)
+single_threaded_cases, multi_threaded_cases, multi_process_cases = filter_test_cases(
+    all_benchmark_cases
+)
+if multi_threaded_cases:
+    raise ValueError(
+        f"Unsupported multi-threaded {BENCHMARK_GROUP} benchmark cases: "
+        f"{[case.name for case in multi_threaded_cases]}"
+    )
 
 
 @pytest.mark.parametrize(
