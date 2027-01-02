@@ -211,7 +211,7 @@ def _event_payloads(entries: Iterable[LogEntry]):
         match = re.fullmatch(CHECKPOINT_RESTORE_END_PATTERN, message)
         if match:
             rank = int(match.group(1))
-            require_finite_nonnegative(match.group(2), "duration_s")
+            duration_s = require_finite_nonnegative(match.group(2), "duration_s")
             location = _require_nonempty_path(match.group(4), "checkpoint_location")
             restore_id = f"restore:{rank}:{location}"
             yield entry, _base_payload(
@@ -221,6 +221,7 @@ def _event_payloads(entries: Iterable[LogEntry]):
                 global_rank=rank,
                 checkpoint_location=location,
                 time_s=require_finite_nonnegative(match.group(3), "time_s"),
+                duration_s=duration_s,
             )
             continue
 
@@ -406,6 +407,13 @@ def parse_entries(
         if completion["time_s"] < start["time_s"]:
             raise MetricEventError(
                 f"restore {restore_id!r} completed before it started"
+            )
+        elapsed_s = completion["time_s"] - start["time_s"]
+        # 1.0s absorbs rounding and minor wall-clock/monotonic drift while catching spliced cross-attempt halves.
+        if abs(elapsed_s - completion["duration_s"]) > 1.0:
+            raise MetricEventError(
+                f"restore {restore_id!r} elapsed time ({elapsed_s:.6f}s) "
+                f"disagrees with logged duration ({completion['duration_s']:.6f}s)"
             )
         rank = start["global_rank"]
         out.restore_metrics[rank].append(

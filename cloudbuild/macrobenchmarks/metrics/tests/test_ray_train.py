@@ -351,6 +351,31 @@ def test_unmatched_restore_halves_fail(entries, match):
         parse(entries)
 
 
+def test_restore_duration_mismatch_fails():
+    with pytest.raises(
+        ray_train.MetricEventError, match="disagrees with logged duration"
+    ):
+        parse(
+            [
+                ray_train.LogEntry(
+                    timestamp=100.0,
+                    message=(
+                        "Checkpoint Restore Start : Rank : 0 : Start time: 100.0 "
+                        "seconds : Path: gs://bucket/checkpoint"
+                    ),
+                ),
+                ray_train.LogEntry(
+                    timestamp=509.0,
+                    message=(
+                        "Finished restoring checkpoint : Rank : 0 : Duration: 9.0 "
+                        "seconds : End Time: 509.0 seconds : "
+                        "Path: gs://bucket/checkpoint"
+                    ),
+                ),
+            ]
+        )
+
+
 @pytest.mark.parametrize("changed", ["global_rank", "checkpoint_location"])
 def test_restore_pair_identity_must_match(changed):
     completion_rank = 1 if changed == "global_rank" else 0
